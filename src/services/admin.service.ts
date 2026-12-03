@@ -31,17 +31,39 @@ const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET || "fallback_admin_session
 
 export class AdminService {
   /**
+   * Read admin credentials strictly from process.env (no hardcoded fallback credentials).
+   * Supports ADMIN_USERNAME / DEFAULT_ADMIN_USERNAME / username and
+   * ADMIN_PASSWORD / DEFAULT_ADMIN_PASSWORD / password.
+   */
+  private static getEnvAdminCredentials(): { username: string; password: string } {
+    const rawEnvUser =
+      process.env.ADMIN_USERNAME ||
+      process.env.DEFAULT_ADMIN_USERNAME ||
+      process.env.username ||
+      "";
+    const rawEnvPass =
+      process.env.ADMIN_PASSWORD ||
+      process.env.DEFAULT_ADMIN_PASSWORD ||
+      process.env.password ||
+      "";
+
+    const username = rawEnvUser.replace(/^["']|["']$/g, "").trim().toLowerCase();
+    const password = rawEnvPass.replace(/^["']|["']$/g, "").trim();
+
+    return { username, password };
+  }
+
+  /**
    * Automatically seed/sync default admin user from environment variables
    */
   static async ensureDefaultAdmin(): Promise<void> {
     try {
-      if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {
-        console.warn("[AdminService] ADMIN_USERNAME or ADMIN_PASSWORD not configured in environment. Skipping default admin seeding.");
+      const { username, password: rawPassword } = AdminService.getEnvAdminCredentials();
+      if (!username || !rawPassword) {
+        console.warn("[AdminService] Admin credentials not configured in environment. Skipping default admin seeding.");
         return;
       }
 
-      const username = (process.env.ADMIN_USERNAME).toLowerCase().trim();
-      const rawPassword = process.env.ADMIN_PASSWORD;
       const hashedPassword = await bcrypt.hash(rawPassword, 10);
 
       const existingAdmin = await Admin.findOne({ username });
@@ -82,26 +104,15 @@ export class AdminService {
     //   throw new Error("Invalid username or password");
     // }
 
-    const username = (usernameInput as string || "").toLowerCase().trim();
-    const password = (passwordInput as string || "");
+    const username = typeof usernameInput === "string" ? usernameInput.toLowerCase().trim() : "";
+    const password = typeof passwordInput === "string" ? passwordInput : "";
 
-    // 2. Strict Environment Variable Verification (100% env-based)
-    const rawEnvUser = process.env.ADMIN_USERNAME || "";
-    const cleanEnvUser = rawEnvUser.replace(/^["']|["']$/g, "").trim().toLowerCase();
-    const envUsername = cleanEnvUser;
+    // 2. Strict Environment Variable Verification (100% env-based, no hardcoded credentials)
+    const { username: envUsername, password: envPassword } = AdminService.getEnvAdminCredentials();
 
-    const rawEnvPass = process.env.ADMIN_PASSWORD || "";
-    const cleanEnvPass = rawEnvPass.replace(/^["']|["']$/g, "").trim();
-
-    const isUsernameValid = Boolean(
-      envUsername && (username === envUsername || username === rawEnvUser.toLowerCase().trim())
-    );
+    const isUsernameValid = Boolean(envUsername && username === envUsername);
     const isPasswordValid = Boolean(
-      rawEnvPass &&
-        (password === rawEnvPass ||
-          password === cleanEnvPass ||
-          password.trim() === cleanEnvPass ||
-          password.trim() === rawEnvPass.trim())
+      envPassword && (password === envPassword || password.trim() === envPassword)
     );
 
     // Fail immediately if credentials do not match environment variables
@@ -187,7 +198,7 @@ export class AdminService {
     }
 
     if (!admin) {
-      const envUsername = (process.env.ADMIN_USERNAME || "").toLowerCase().trim();
+      const { username: envUsername } = AdminService.getEnvAdminCredentials();
       if (envUsername && payload.username === envUsername) {
         return {
           _id: payload.sub,
@@ -358,7 +369,11 @@ export class AdminService {
       notes: (input.notes || "").trim(),
       verified: input.verified !== undefined ? Boolean(input.verified) : true,
       assignmentSource: input.assignmentSource || 'librarian',
-      metadataSource: input.metadataSource || 'manual',
+      metadataSource:
+        input.metadataSource &&
+        ['google-books', 'openlibrary', 'manual', 'gemini'].includes(input.metadataSource)
+          ? input.metadataSource
+          : 'manual',
     });
 
     await book.save();
