@@ -81,7 +81,7 @@ export function createThrottleMiddleware(options: ThrottleOptions = {}) {
 
     record.lastRequestTime = now
 
-    if (record.attemptsCount >= maxAttempts) {
+    if (record.attemptsCount > maxAttempts) {
       record.blockedUntil = now + blockDurationMs
       ipStore.set(clientIp, record)
       res.status(429).json({
@@ -99,8 +99,8 @@ export function createThrottleMiddleware(options: ThrottleOptions = {}) {
 
 // Default export for admin login route
 export const adminLoginThrottle = createThrottleMiddleware({
-  minIntervalMs: 800,
-  maxAttempts: 3, // Multiple attempts within 1 minute
+  minIntervalMs: 500,
+  maxAttempts: 5, // Allow up to 5 attempts within 1 minute before locking out
   windowMs: 60 * 1000, // 1 minute window
   blockDurationMs: 60 * 1000, // 1 minute block
 })
