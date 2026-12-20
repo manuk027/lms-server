@@ -1,6 +1,7 @@
 
 import bcrypt from 'bcryptjs'
 import jwt from 'jsonwebtoken'
+import mongoose from 'mongoose'
 import { Admin, IAdmin } from '../models/Admin'
 import { Author } from '../models/Author'
 import { Book } from '../models/Book'
@@ -30,26 +31,58 @@ const ADMIN_JWT_SECRET = process.env.ADMIN_JWT_SECRET || "fallback_admin_session
 
 export class AdminService {
   /**
-   * Automatically seed a default admin user if no admin exists in the database
+   * Read admin credentials strictly from process.env (no hardcoded fallback credentials).
+   * Supports ADMIN_USERNAME / DEFAULT_ADMIN_USERNAME / username and
+   * ADMIN_PASSWORD / DEFAULT_ADMIN_PASSWORD / password.
+   */
+  private static getEnvAdminCredentials(): { username: string; password: string } {
+    const rawEnvUser =
+      process.env.ADMIN_USERNAME ||
+      process.env.DEFAULT_ADMIN_USERNAME ||
+      process.env.username ||
+      "";
+    const rawEnvPass =
+      process.env.ADMIN_PASSWORD ||
+      process.env.DEFAULT_ADMIN_PASSWORD ||
+      process.env.password ||
+      "";
+
+    const username = rawEnvUser.replace(/^["']|["']$/g, "").trim().toLowerCase();
+    const password = rawEnvPass.replace(/^["']|["']$/g, "").trim();
+
+    return { username, password };
+  }
+
+  /**
+   * Automatically seed/sync default admin user from environment variables
    */
   static async ensureDefaultAdmin(): Promise<void> {
     try {
-      const adminCount = await Admin.countDocuments();
-      if (adminCount === 0) {
-        const username = (process.env.DEFAULT_ADMIN_USERNAME || "admin").toLowerCase().trim();
-        const rawPassword = process.env.DEFAULT_ADMIN_PASSWORD || "Admin@123";
-        const hashedPassword = await bcrypt.hash(rawPassword, 10);
+      const { username, password: rawPassword } = AdminService.getEnvAdminCredentials();
+      if (!username || !rawPassword) {
+        console.warn("[AdminService] Admin credentials not configured in environment. Skipping default admin seeding.");
+        return;
+      }
 
+      const hashedPassword = await bcrypt.hash(rawPassword, 10);
+
+      const existingAdmin = await Admin.findOne({ username });
+      if (!existingAdmin) {
         const defaultAdmin = new Admin({
           username,
           password: hashedPassword,
-          fullName: "Library Superadmin",
-          email: "admin@library.local",
+          fullName: process.env.ADMIN_FULL_NAME || "Library Superadmin",
+          email: process.env.ADMIN_EMAIL || "admin@library.local",
           role: "superadmin",
         });
 
         await defaultAdmin.save();
-        console.info(`[AdminService] Seeded default admin: "${username}" with configured password.`);
+        console.info(`[AdminService] Seeded default admin: "${username}" from environment.`);
+      } else {
+        // Keep DB credentials in sync with environment password
+        existingAdmin.password = hashedPassword;
+        await existingAdmin.save();
+        console.info(`[AdminService] Synchronized admin "${username}" credentials from environment.`);
       }
     } catch (err) {
       console.error("[AdminService] Error checking/seeding default admin:", err);
@@ -57,51 +90,92 @@ export class AdminService {
   }
 
   /**
-   * Authenticate admin by username and password
+   * Authenticate admin by username and password.
+   * Credentials are verified strictly against environment variables (no database password check).
    */
   static async login(usernameInput: unknown, passwordInput: unknown): Promise<{ admin: Omit<IAdmin, "password">; token: string }> {
     // 1. Validate inputs using decoupled AdminValidators (SOLID)
-    const validation = AdminValidators.validateLoginInput({
-      username: usernameInput,
-      password: passwordInput,
-    });
+    // const validation = AdminValidators.validateLoginInput({
+    //   username: usernameInput,
+    //   password: passwordInput,
+    // });
 
-    if (!validation.isValid) {
+    // if (!validation.isValid) {
+    //   throw new Error("Invalid username or password");
+    // }
+
+    const username = typeof usernameInput === "string" ? usernameInput.toLowerCase().trim() : "";
+    const password = typeof passwordInput === "string" ? passwordInput : "";
+
+    // 2. Strict Environment Variable Verification (100% env-based, no hardcoded credentials)
+    const { username: envUsername, password: envPassword } = AdminService.getEnvAdminCredentials();
+
+    const isUsernameValid = Boolean(envUsername && username === envUsername);
+    const isPasswordValid = Boolean(
+      envPassword && (password === envPassword || password.trim() === envPassword)
+    );
+
+    // Fail immediately if credentials do not match environment variables
+    if (!isUsernameValid || !isPasswordValid) {
+      console.warn(
+        `[AdminService] Authentication rejected for username: "${username}". matchesUsername=${isUsernameValid}, matchesPassword=${isPasswordValid}`
+      );
       throw new Error("Invalid username or password");
     }
 
-    const username = (usernameInput as string).toLowerCase().trim();
-    const password = passwordInput as string;
+    // 3. Find or initialize the admin record in MongoDB for ObjectId relations & auditing
+    let admin: any = null;
+    let adminId = new mongoose.Types.ObjectId().toString();
+    let adminRole = "superadmin";
 
-    // 2. Lookup admin by username
-    const admin = await Admin.findOne({ username });
-    if (!admin) {
-      throw new Error("Invalid username or password");
+    try {
+      if (mongoose.connection.readyState === 1) {
+        admin = await Admin.findOne({ username: envUsername });
+        const hashedPassword = await bcrypt.hash(password, 10);
+
+        if (!admin) {
+          admin = new Admin({
+            username: envUsername,
+            password: hashedPassword,
+            fullName: process.env.ADMIN_FULL_NAME || "Library Superadmin",
+            email: process.env.ADMIN_EMAIL || (envUsername.includes("@") ? envUsername : "admin@library.local"),
+            role: "superadmin",
+            lastLogin: new Date(),
+          });
+          await admin.save();
+        } else {
+          admin.password = hashedPassword;
+          admin.lastLogin = new Date();
+          await admin.save();
+        }
+        adminId = admin._id.toString();
+        adminRole = admin.role;
+      }
+    } catch (dbErr) {
+      console.warn("[AdminService] Database sync warning during login (non-fatal):", dbErr);
     }
 
-    // 3. Verify bcrypt password
-    const isPasswordValid = await bcrypt.compare(password, admin.password);
-    if (!isPasswordValid) {
-      throw new Error("Invalid username or password");
-    }
-
-    // 4. Update last login
-    admin.lastLogin = new Date();
-    await admin.save();
-
-    // 5. Generate admin session JWT
-    // The session is tied to the browser session (expires when browser is closed via session cookie and sessionStorage)
+    // 4. Generate admin session JWT
     const payload: AdminTokenPayload = {
-      sub: admin._id.toString(),
-      username: admin.username,
-      role: admin.role,
+      sub: adminId,
+      username: envUsername,
+      role: adminRole,
       type: "admin",
     };
 
     // Token has a 24-hour backup expiration if left open, but is destroyed when the browser is closed
     const token = jwt.sign(payload, ADMIN_JWT_SECRET, { expiresIn: "24h" });
 
-    const safeAdmin = admin.toJSON() as unknown as Omit<IAdmin, "password">;
+    const safeAdmin = admin
+      ? (admin.toJSON() as unknown as Omit<IAdmin, "password">)
+      : ({
+          _id: adminId,
+          username: envUsername,
+          fullName: process.env.ADMIN_FULL_NAME || "Library Superadmin",
+          email: process.env.ADMIN_EMAIL || (envUsername.includes("@") ? envUsername : "admin@library.local"),
+          role: "superadmin",
+        } as unknown as Omit<IAdmin, "password">);
+
     return { admin: safeAdmin, token };
   }
 
@@ -114,8 +188,26 @@ export class AdminService {
       throw new Error("Invalid admin token type");
     }
 
-    const admin = await Admin.findById(payload.sub);
+    let admin = null;
+    try {
+      if (mongoose.connection.readyState === 1 && payload.sub) {
+        admin = await Admin.findById(payload.sub);
+      }
+    } catch {
+      // ignore lookup error
+    }
+
     if (!admin) {
+      const { username: envUsername } = AdminService.getEnvAdminCredentials();
+      if (envUsername && payload.username === envUsername) {
+        return {
+          _id: payload.sub,
+          username: envUsername,
+          fullName: process.env.ADMIN_FULL_NAME || "Library Superadmin",
+          email: process.env.ADMIN_EMAIL || "admin@library.local",
+          role: payload.role || "superadmin",
+        } as unknown as IAdmin;
+      }
       throw new Error("Admin account not found");
     }
 
@@ -277,7 +369,11 @@ export class AdminService {
       notes: (input.notes || "").trim(),
       verified: input.verified !== undefined ? Boolean(input.verified) : true,
       assignmentSource: input.assignmentSource || 'librarian',
-      metadataSource: input.metadataSource || 'manual',
+      metadataSource:
+        input.metadataSource &&
+        ['google-books', 'openlibrary', 'manual', 'gemini'].includes(input.metadataSource)
+          ? input.metadataSource
+          : 'manual',
     });
 
     await book.save();
@@ -317,7 +413,7 @@ export class AdminService {
       authorName?: string;
       publication?: string;
       noOfPages?: number | string;
-    noOfCopies?: number | string;
+      noOfCopies?: number | string;
       language?: string;
       category?: string;
       imageUrl?: string;
@@ -345,7 +441,7 @@ export class AdminService {
     const previousAuthorIds = Array.isArray(book.authors) ? [...book.authors] : [];
     const previousShelf = book.shelf;
 
-   // 1 - book name
+    // 1 - book name
     const rawName = input.name || input.bookName;
     if (rawName !== undefined) {
       if (!rawName.trim()) throw new Error("Book title/name cannot be empty.");
@@ -361,7 +457,7 @@ export class AdminService {
       }
       book.publisher = publisher._id as any;
     }
-     // 3- author name
+    // 3- author name
     if (input.authorName !== undefined) {
       const rawAuthor = input.authorName.trim();
       if (!rawAuthor) throw new Error("Author name cannot be empty.");
@@ -1194,7 +1290,7 @@ export class AdminService {
         { link: { $regex: 'tab=borrow' }, read: false, userId: loan.user?._id },
         { read: true }
       );
-    } catch {}
+    } catch { }
 
     return loan;
   }
@@ -1299,7 +1395,7 @@ export class AdminService {
         { link: { $regex: 'tab=extension' }, read: false, userId: loan.user?._id },
         { read: true }
       );
-    } catch {}
+    } catch { }
 
     return loan;
   }
@@ -1455,7 +1551,7 @@ export class AdminService {
         { link: { $regex: 'tab=return' }, read: false, userId: loan.user?._id },
         { read: true }
       );
-    } catch {}
+    } catch { }
 
     return loan;
   }

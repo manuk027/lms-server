@@ -36,6 +36,7 @@ export class AdminController {
       })
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : 'Login failed'
+      console.warn(`[AdminController] Admin login failed: ${message}`)
       res.status(401).json({
         success: false,
         error: message,
@@ -67,7 +68,12 @@ export class AdminController {
    * POST /api/admin/auth/logout
    */
   static async logout(_req: Request, res: Response): Promise<void> {
-    res.clearCookie(ADMIN_SESSION_COOKIE, { path: '/' })
+    res.clearCookie(ADMIN_SESSION_COOKIE, {
+      httpOnly: true,
+      secure: process.env.NODE_ENV === 'production',
+      sameSite: process.env.NODE_ENV === 'production' ? 'none' : 'lax',
+      path: '/',
+    })
     res.status(200).json({
       success: true,
       message: 'Admin logged out successfully',
@@ -946,7 +952,7 @@ export class AdminController {
   }
 
   /**
-   * Server-side ISBN lookup with Google Books & OpenLibrary
+   * Server-side ISBN lookup with Google Books, OpenLibrary & Gemini Search Grounding fallback
    * POST /api/admin/books/lookup-isbn
    */
   static async lookupIsbn(
@@ -970,7 +976,10 @@ export class AdminController {
     } catch (error: unknown) {
       const message =
         error instanceof Error ? error.message : 'Failed to lookup ISBN'
-      res.status(404).json({
+      const explicitStatus = (error as { statusCode?: number })?.statusCode
+      const isInvalidFormat = /valid 10-digit or 13-digit ISBN/i.test(message)
+      const status = explicitStatus === 429 ? 429 : isInvalidFormat ? 400 : 404
+      res.status(status).json({
         success: false,
         error: message,
       })
