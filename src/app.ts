@@ -30,6 +30,14 @@ export function createApp() {
           return callback(null, true)
         }
 
+        // In non-production mode, allow localhost and 127.0.0.1 on any port (dev/preview)
+        if (
+          process.env.NODE_ENV !== 'production' &&
+          /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+        ) {
+          return callback(null, true)
+        }
+
         callback(null, false)
       },
       credentials: true,
